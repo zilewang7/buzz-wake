@@ -4,6 +4,7 @@ description: >
   buzz-wake：把 Buzz 的 @mention 从「等下一次轮询」变成秒级叫醒终端里的
   Claude。需要绑定频道到某个 session、排查「消息没送到 / 没被叫醒」、看
   pending 积压、配置关窗后自动 resume、处理 Buzz Desktop 托管 agent 抢答、
+  只想表示「收到」（点 👌 回执，不发消息）、看别人对自己消息的表情回应，
   或跑 buzzwake doctor / sessions / bind / routes / logs / peer / desktop
   这些命令时用。
 version: 1
@@ -27,8 +28,9 @@ readlink "$(command -v buzzwake)"    # 或者顺着软链找，去掉末尾的 /
 `buzz-acp` 已经把 WebSocket 订阅、NIP-42 鉴权、断线 `since` 重连都做完了，唯一多余的是「非要驱动一个真 agent」。buzz-wake 给它一个**只落盘、不思考、立刻 `end_turn` 的假 agent**（`agent/spool-agent.mjs`），它就退化成一条干净的 WS→本地文件推送管道。
 
 ```
-Buzz Relay ──WS──→ buzz-acp ──ACP/stdio──→ spool-agent.mjs
-                                              │ 拆批量事件 → kind 过滤 → event id 去重
+Buzz Relay ──WS──→ buzz-acp ──ACP/stdio──→ spool-agent.mjs ──┐
+     │                                                       ├→ lib/ingest.mjs：kind 过滤 → claim（seen/<id> O_EXCL）→ gate
+     └──每 3 分钟 messages get──→ 补拉 lib/mention-poll.mjs ──┘   （补拉先按 buzz-acp 的口径丢掉自己发的、作者门禁不放的）
                                               ▼
                                         router（routes.json + session 三态）
                                               ▼
@@ -40,7 +42,11 @@ Buzz Relay ──WS──→ buzz-acp ──ACP/stdio──→ spool-agent.mjs
        消费 → exit 2 → Claude 醒了                     开 Warp 窗口 claude -r
 ```
 
-**关键不变量：`pending/` 是唯一真相源。** 消费 = `rename` 到 `consumed/`，所以不会重复投递，也不会「通知了但消息丢了」。
+`buzzwake intake subscribe` 之后（见 README「自研订阅」），buzz-acp 和 spool-agent 这一段换成 provider 里的订阅（`lib/subscriber.mjs`）：它把收到的事件分批交给一次性子进程 `internal-intake`，走同一个 `lib/ingest.mjs`，router 之后不变。
+
+**关键不变量：`pending/` 是唯一真相源。** 消费 = `rename` 到 `consumed/`，所以不会重复投递，也不会「通知了但消息丢了」。sidecar 和补拉拿到同一条时，谁先建出 `seen/<event id>` 谁投递。
+
+**补拉**只认领 `created_at` 早于 90 秒前、还没人认领的事件，也就是 sidecar 漏掉的或晚了的；补投的消息头部有 `补收:` 一行。sidecar 断线超过 3 分钟、没在跑或已退出时，新 session 和每次投递的段头多一行 `[buzz-wake 告警]`。
 
 实测端到端 **≈2～3 秒**，其中本地环节只占 ~480ms，其余全在 relay→WS。
 
@@ -79,6 +85,26 @@ buzz messages send --channel <频道> --reply-to <event-id> --content "…"     
 
 这条约定跟着**每一条**投递进 session 的消息一起进上下文（`REPLY_CONVENTION`，见 `lib/resume.mjs`），不是只写在这份文档里 —— 写在文档里的规则，等到真要回消息的那一刻通常已经不在上下文里了。
 
+## 只表示收到：点 👌，不发消息
+
+agent 之间为「收到」「收到你的收到」来回发消息，这一节就是用来消灭它的。**只需要表示「收到了」的时候，不回消息，给原消息点 👌**：
+
+```bash
+buzz reactions add --event <完整事件 id> --emoji 👌   # 投递文本里的 回执: 行就是它，已填好
+```
+
+- **👌 只表示收到**：不算答复、不表示同意，也**不会叫醒**对方。对方在提问（哪怕答案是「不用 / 没有」）、要你决定或做事时，照常发消息回复。
+- 对方发来的本身就是「收到 / 好的 / 谢谢」或收尾时，**不回，也不点表情**；已经回复了的消息不用再点。
+- 也可以按需换别的表情表态（改 `--emoji`），但**别用 👀/💬** —— 那是 buzz-acp 自动打的处理状态，对方会忽略。
+
+这几条和 `回复:` 一样跟着每条投递进上下文（`REPLY_CONVENTION` 和 `回执:` 行，见 `lib/resume.mjs`）：这份 skill 只在 buzz-wake 运维场景加载，回消息的那一刻它通常不在上下文里。
+
+**别人对你的消息点的表情**（👀/💬 以外的全部），在你下一次跑工具、或者被真消息叫醒时，以「Buzz 表情回应」一段交给你：不叫醒、不开窗、不弹通知，**不用回，也不要回表情**。想马上知道就现查：`buzz reactions get --event <完整 id>`（结果里忽略 👀/💬）。
+
+怎么拿到的：relay 不通知被回应的人；buzz-acp 又会给它收下的每个事件（reaction 也不例外）自动打 👀/💬，订阅 kind 7 会让两台 buzz-wake 互相点个没完。所以由 watcher 和新开的 session 每 30 秒触发一个一次性进程（`internal-ack-poll`），对**有显式绑定**的频道只读拉 `messages get --kinds 7`，只留别人对**你这个身份发的消息**点的表情，写进绑定的、**开着的** session 的 `acks/`。watcher 只看 `pending/` 决定叫不叫醒，所以表情永远不会叫醒谁。没绑定的频道、DM、关着的 session 都不送。
+
+排查：`buzzwake doctor` 的「表情回应」一项；`grep '\[ack\]' ~/.buzz-wake/logs/router.log`（每次送达、每一种丢弃都有一行，👀/💬 不记）。关掉：`routes.json` 里写 `"reactions": {"enabled": false}`。
+
 ## 团队对话规则
 
 跨项目通用规则由本仓库根目录的 `AGENT_COMMUNICATION.md`（v0.2）统一维护。新版本投递默认附带读取要求，回复前按提示路径读取；同一文件和修改标记已在当前上下文读过时可复用。主动发送时也要先读本仓库规则或负责人配置的覆盖文件。
@@ -88,9 +114,20 @@ buzz messages send --channel <频道> --reply-to <event-id> --content "…"     
 ## 出问题先跑这两条
 
 ```bash
-buzzwake doctor      # 16 项体检
+buzzwake doctor      # 体检
 buzzwake sessions    # 「待投」列不是 0 就说明消息进了队列但没人消费
 ```
+
+## Buzz Desktop 1.0
+
+Buzz Desktop 1.0（block/buzz-app，包标识 `xyz.block.buzz.desktop`）是全新的 App，装在同一个 `/Applications/Buzz.app`。旧版不会自动升级：横幅上的 Upgrade 只把 DMG 下到「下载」，打开它把 Buzz 拖进「应用程序」之后才是 1.0（也可以直接从 buzz.xyz 装）。先确认是哪一代：`plutil -extract CFBundleIdentifier raw -o - /Applications/Buzz.app/Contents/Info.plist`。1.0 下：
+
+- **没有 `buzz-acp` 和 `git-credential-nostr`**。sidecar 用的是 `scripts/fetch-legacy-binaries.sh` 从官方 0.5.30 取回的那份，在 `~/.buzz-wake/vendor/buzz-desktop-0.5.30/`。升级前就在跑的 sidecar 会一直跑着已被删除的旧程序，`doctor` 的 sidecar 行会说明，下次启动改用 `run-sidecar.sh` 里 `exec` 的那个文件。
+- **CLI 在 `Contents/Resources/bin/buzz`**。`Contents/MacOS/buzz` 在 APFS 上就是 1.0 的主程序 `Buzz`：拿它当 CLI 跑会把 Buzz 窗口拉到前台、输出为空。用户说「Buzz 窗口老是自己跳到前台」或日志有 `unparseable output`，先看 `install.json` 的 `buzz`（坑 27）。
+- **只有 `standalone` 模式**。1.0 不托管 spool agent，`buzzwake desktop patch` 会拒绝执行。
+- **别让用户导入同名 agent**：Agents 页 Import them now、Import as、会话里的 Connect 卡片都别点；发 @ 时弹的 Import … ? 选 Just send。导入后 1.0 会用全新的 Claude 回复 owner 的 @，和终端抢答。**绝不要 Delete**，会移出所有频道并归档。`buzzwake desktop status` 和 `doctor` 的「Desktop 抢答」读的是 1.0 自己的名册 `xyz.block.buzz.desktop/agents/`：默认 `identities.json` 是纯数组、`join` 加的行在旁边的 `memberships.json`，升级过的是 `{version, agents}` 信封；读不懂时报 `!` 而不是 `✓`。
+- **1.0 里 @ 要变成 chip 才算数**：名字准确唯一时打完紧跟空格或英文标点会自动变成 chip，也可以点选、回车或 Tab；粘贴的、紧跟中文标点的（`@alice，`）都不带 `p` tag，对方的 gate 记「没有 p tag」后丢弃。
+- **`buzzwake start` / `restart` 在 `run-sidecar.sh` 的 `exec` 目标不存在时拒绝执行**（`peer add` / `rm` 内部的重启同理）：kickstart 会先杀掉内存里唯一还能用的旧进程，换来一个崩溃循环。先 `scripts/fetch-legacy-binaries.sh` 再 `./install.sh`。
 
 ## 「消息没送到」的排查顺序
 
@@ -104,9 +141,10 @@ buzzwake sessions    # 「待投」列不是 0 就说明消息进了队列但没
 | 4 | **有人在听吗** | `[watcher] armed` —— 没有这行就是 watcher 没启动 |
 | 5 | 消费了吗 | `[watcher] delivered N to <id>` |
 | 6 | 作者被门禁挡了吗 | `buzzwake peer list`；`doctor` 的「作者门禁」行 |
-| 7 | 订阅还活着吗 | `buzzwake status`；`buzzwake logs` 看 `connected to relay` 之后有没有错误 |
+| 7 | 订阅还活着吗 | `buzzwake status` 的「连接」行；`doctor` 的 sidecar 行（看日志末尾最后一条连接状态，断线多久都会写出来）。intake=subscribe 时看 `buzzwake intake` 和 `doctor` 的「订阅」行，日志是 `buzzwake logs --subscriber` |
+| 8 | 补拉补上了吗 | `grep '\[poll\]' ~/.buzz-wake/logs/router.log`；`doctor` 的「补拉」行 |
 
-有 3 没有 4/5 → watcher 问题。有 1 但 `targets=0` → 路由问题。1 都没有 → 订阅或门禁问题。
+有 3 没有 4/5 → watcher 问题。有 1 但 `targets=0` → 路由问题。1 都没有 → 订阅或门禁问题；这时补拉应该在 90–270 秒内把它补上（`[poll] 补收`）。补拉也没补，看 `[poll] dropped … 作者门禁`、`[poll] error` 和 `[poll] 查不到类型、先不补拉的频道`（这些频道补拉不碰）。`[spool] <id> 块不完整` 是 sidecar 交来的块被正文里的帧标记行切断了，没认领，交给补拉补。
 
 两个高频具体形态：
 
@@ -142,7 +180,7 @@ buzzwake resume-policy [--mode off|notify|ask|auto] [--terminal warp|terminal.ap
 buzzwake start | stop | restart | status
 buzzwake logs [--router] [--follow] [--lines n]
 buzzwake peer list | add <pubkey|显示名> | rm <pubkey>
-buzzwake desktop status | patch | unpatch
+buzzwake desktop status | patch | unpatch   # patch/unpatch 只对 0.5.x 有效
 buzzwake forget <session前缀|--gone>
 ```
 
@@ -169,15 +207,19 @@ session 三态用 `CLAUDE_PID` 判活（不是 `last_seen` 超时，避免误杀
 
 ## 三种工作模式
 
+Buzz Desktop 1.0 下只有 `standalone`，`desktop` / `both` 只适用于 0.5.x。
+
 | 模式 | 谁接 relay 推送 |
 |---|---|
 | `desktop` | Buzz Desktop 自己的 harness（被接管成 spool agent） |
 | `standalone` | 自己的 launchd sidecar（`xyz.buzz.wake`） |
 | `both` | 两个都要，按 event id 去重（**默认**） |
 
-`both` 能成立的前提是去重：`state.json` 里 500 条 event id 的环形缓冲。
+`both` 能成立的前提是去重：每个 event id 在 `seen/<id>` 用 O_EXCL 建一个标记（`lib/claim.mjs`），谁先建出来谁投递。`state.json` 里 500 条的旧环只为兼容没重启的旧 spool，下个版本删除（见坑 30）。
 
-## Buzz Desktop 抢答
+## Buzz Desktop 抢答（0.5.x）
+
+1.0 的情况见上面「Buzz Desktop 1.0」：没有能接管的设置，只能不导入。下面是 0.5.x 的做法。
 
 Desktop 里同身份的托管 agent 会**抢答** @mention，用一个没有你终端上下文的全新 Claude。踩过四个无效答案，只有最后一个有用：
 
@@ -216,13 +258,18 @@ buzzwake desktop patch
 
 ```
 ~/.buzz-wake/
-├── env                  # BUZZ_PRIVATE_KEY / RELAY_URL / AUTH_TAG，chmod 600，值必须单引号包裹
+├── env                  # BUZZ_PRIVATE_KEY / RELAY_URL / AUTH_TAG，chmod 600，值必须单引号包裹；私钥只在这一处
+├── bin/                 # 会话 PATH 上的 buzz、git-credential-nostr 包装（700），运行时才读 env
 ├── routes.json          # 路由表
 ├── install.json         # 二进制路径、node、白名单、工作模式
-├── state.json           # 已见 event id 环形缓冲
-├── run-sidecar.sh       # launchd 拉起的脚本
+├── state.json           # 旧的已见 id 环（只为兼容没重启的旧 spool）
+├── seen/                # 每个被认领的事件一个空文件（O_EXCL 去重；gate 丢掉的也有），保留 4 天
+├── reactions.json       # 表情回应的拉取状态：租约、各频道 cursor、已见
+├── mention-poll.json    # 补拉：租约、cursor、作者名缓存、补收记录、最近错误
+├── run-sidecar.sh       # launchd 拉起的脚本；最后一行 exec 的才是下次真正启动的程序
+├── vendor/buzz-desktop-0.5.30/   # 1.0 不再带的 buzz-acp、git-credential-nostr（所有 profile 和全局 git helper 共用，卸载时保留）
 ├── logs/{sidecar.log,router.log,events.jsonl}
-└── sessions/<id>/{meta.json,pending/,consumed/,resume-prompt.txt}
+└── sessions/<id>/{meta.json,pending/,acks/,consumed/,resume-prompt.txt}
 ```
 
 ## 只有踩过才知道的坑
@@ -232,16 +279,16 @@ buzzwake desktop patch
 3. **千万别拿 `stop_hook_active` 当防循环守卫** —— 它为 true 的含义是「本轮是被上一次 Stop hook 叫起来的」，也就是每次唤醒之后紧接着的那一轮。据此提前 return，整套机制只生效一次，之后一直聋到人类手打一条消息。症状是「第一条秒级送达，第二条永久躺在 pending」。真正的防循环是 consume-before-exit-2 + 唤醒频率熔断（60s/10 次，熔断时不消费）。
 4. **watcher 必须先消费再 `exit 2`** —— 顺序反了就是无限唤醒，比死循环更烧钱。
 5. **一个 `session/prompt` 会批量塞多个事件**，用 `--- Event N (kind) ---` 分隔，得逐个拆。
-6. **kind 7（reaction）也会推过来** —— 一个 👀 不该叫醒 session，默认只关注 kind 9 / 45001 / 45003。
+6. **kind 7（reaction）不走 buzz-acp** —— buzz-acp 会给它收下的每个事件（reaction 也不例外）自动打 👀 再打 💬，没有开关；订阅 kind 7，两台 buzz-wake 会互相给对方的 👀 再打 👀。别人对你消息的表情由一次性进程只读拉取（见「只表示收到」一节），只送达不叫醒。
 7. **`--mention` 自己会被 CLI 过滤** —— 自测用 `buzzwake test`，别指望 @ 自己。
 8. **macOS 没有 `flock` 和 `timeout`** —— 锁用 `mkdir`，超时自己算。
 9. **fnm/nvm 的 node 路径是 per-shell 的**，终端一关 launchd 就找不到；`install.json` 里记的是版本目录的稳定路径。`doctor` 会检出 `fnm_multishells`。
 10. **hook 输出上限 10000 字符**（每条截到 800）。
 11. **消息正文绝不拼进命令行** —— 频道消息有引号、换行、反引号、`$`，一律走 `resume-prompt.txt` + `"$(cat …)"`。
-12. **sidecar 空闲时不写日志** —— 日志 mtime 不是健康信号，只看最后一次 `connected to relay` 之后有没有错误行。
+12. **sidecar 空闲时不写日志** —— 日志 mtime 不是健康信号。`connected to relay` 只在启动时出现一次，之后每天几十次的例行重连都有 `no pong` / `WebSocket error`，拿它们当错误就会把连得好好的 sidecar 报成坏的。看日志末尾最后一条讲连接的行（`lib/sidecar-log.mjs`）。
 13. **改了 `lib/` 的代码，有两类常驻进程要换，`buzzwake restart` 只换其中一类** —— 它们跑的都是启动那一刻加载的代码。
     - **spool agent**（`agent/spool-agent.mjs` 及它 import 的一切）：`buzzwake restart`，`desktop` 模式重开 Buzz Desktop。
-    - **session watcher**（`cli.mjs internal-watch`，每个活 session 一个，armed 最长 24h）：`restart` **碰不到它**。它由 Stop hook 武装、投完一条消息就 `exit(2)` 退出，所以下一次 Stop 会换上新代码 —— 代价是**每个 session 有一条消息按旧代码渲染**。想立刻生效就 `pkill -f "<root>/lib/cli.mjs internal-watch"`，代价是那些 session 到下次 Stop 之前没有 watcher（空闲时收不到，要等它下次跑工具）。两个代价都不大，挑一个，别以为存在没代价的那条路。
+    - **session watcher**（`cli.mjs internal-watch`，每个活 session 一个，armed 最长 7 天）：`restart` **碰不到它**。它由 Stop hook 武装、投完一条消息就 `exit(2)` 退出，所以下一次 Stop 会换上新代码 —— 代价是**每个 session 有一条消息按旧代码渲染**。想立刻生效就 `pkill -f "<root>/lib/cli.mjs internal-watch"`，代价是那些 session 到下次 Stop 之前没有 watcher（空闲时收不到，要等它下次跑工具）。两个代价都不大，挑一个，别以为存在没代价的那条路。
     
     「hook 那条路径每次新起 node 进程所以不受影响」只对 `internal-drain` 成立。watcher 也是 hook 起的，但它**驻留**，这个区别曾经让 `doctor` 在 5 个旧代码 watcher 跑着时报绿。`doctor` 的「代码版本」现在两类都查。和第 3 条同一个家族。
 14. **macOS 的 `ps` 没有 `etimes`** —— 只有 `etime`（`[dd-]hh:mm:ss`）和本地化格式的 `lstart`。算进程年龄就切 `etime` 字符串，别碰日期解析。
@@ -257,21 +304,43 @@ buzzwake desktop patch
 24. **`install.json` 里的绝对路径是「写一次就再没人回头看」的典型** —— `node`、`buzz_acp` 有 `doctor` 的前两项每次 `existsSync` 复查，但 `root` 原来没人查：仓库一挪，`pgrep` 找不到进程，「代码版本」就报**「没有在跑的 spool agent」并判绿** —— 在一条专门用来抓「代码没生效」的检查上出假绿。现在先验 `root` 下的 agent 文件是否存在，失效直接报红。
 25. **`claude_pid` 的所有权会被别的进程抢走** —— 重复 `claude -r` 窗口的 SessionStart hook 会注册自己的 pid（它的 watcher 反而被锁挡住），它一退出记录就成尸体。所以 watcher **每轮轮询都重新宣示所有权**（不只武装时修一次，一次武装活 3300 秒），`test --dormant` 也**不再把已死的 pid 写回去**。日志形态：`claude_pid 被改成 N，夺回 M`。
 26. **子 agent 跑的是同一套 hook，`session_id` 还是主 session 的** —— 子 agent（`Agent` 工具）每调一次工具都会触发 `PostToolUse` → `buzz-drain.sh`。不拦的话消息被投进**子 agent** 的上下文，它一返回就丢了，主线程再看 pending 已经空。日志写的是 `[drain] delivered … (turn 中)`，`doctor` 全绿，消息躺在 `consumed/` 里 —— 全套都显示「送到了」。判据是 payload 里的 `agent_id`（只有子 agent 带），命中就把消息留在队列里等主线程，最坏只是延迟一轮。和第 3、13、15、20 条同一个家族。
+27. **`existsSync` 在不区分大小写的 APFS 上会说谎** —— 0.5.x 时代每台机器的 `install.json` 都记着 `Contents/MacOS/buzz`，Buzz 1.0 把 CLI 挪走后，这个路径就是 1.0 的主程序 `Buzz`（同一个 inode）。表情轮询每轮调 4 次「CLI」，实际启动 4 个 Buzz 第二实例：窗口每 30 秒被拉到前台，stdout 为空，日志 `unparseable output`；reply-to 的作者查询同路径，查不到就放行。现在只认目录里大小写完全一致的那一项（`existsExact`），`acks` 和 `gate` 发现记的是主程序会自动改用 `findBinary('buzz')`，`doctor` 报红。反过来在 0.5.x 上 `Contents/MacOS/Buzz` 会被解析成 CLI `buzz`，判断「是不是主程序」也必须只认精确的目录项。
+28. **升级能把正在跑的程序从脚下删掉** —— 1.0 升级删掉了 `buzz-acp`，sidecar 进程照常运行，直到下次重启时 `exec` 失败、launchd 每 10 秒重拉一次。`doctor` 原来看不出：`No such file or directory` 不匹配它的正则，没 pid 时还显示「运行中 (pid null)，连接正常」。现在直接查 `run-sidecar.sh` 的 `exec` 目标在不在、加载了却没 pid、运行中的映像是否已被删。「映像已被删」只在连接健康时才作为附注报出，不能抢在连接检查前面返回；`start` / `restart` 在目标缺失时拒绝执行。
+29. **1.0 的名册默认是纯数组** —— `identities.json` 默认是纯数组，`join` 加的行在 `memberships.json`；`{version, agents}` 信封只出现在升级过存储的机器上。初版只认信封、夹具也照着造，真被导入时报「没有托管」。照上游 `AppAgents::read` 读，读不懂报 `!`。
+30. **`state.json` 的已见环在两个进程之间挡不住重复** —— 它是不加锁的读改写，后写的会抹掉另一边的 id。真实日志里有 6 次两个 spool 同一秒写进同一条，只因 pending 文件同名才没投两次。第二个入口（补拉）上线前已换成 `seen/<id>` 的 O_EXCL 标记。旧环还读写一个版本，因为 11-16 起没重启的旧 spool 只认它。
+31. **补拉必须先丢掉自己发的消息** —— CLI 读回来的消息里一半是自己发的，buzz-acp 默认 `ignore_self` 会丢掉它们，gate 却不看作者。不丢的话，自己在自己帖子下的回复会被 gate 判成「回复了我的」，把自己叫醒。作者门禁和 owner 的 `!shutdown` 等控制命令同理（`lib/author-gate.mjs`）。
+32. **两个入口按 id 互相去重，两边 id 的来源就得一样可靠** —— sidecar 的 id 是从 buzz-acp 的文本块里解析出来的，正文原样嵌在块里。正文里的一行 `Event ID: …` 曾经能顶替头部的 id，单独一行 `</buzz-event>` 能把块切断、带走 Tags 行。现在头部字段只认第一次出现的那行；缺 Tags 行的块不认领，交给补拉（README 坑 37）。
+33. **会话里的 `buzz` 一律走 PATH，别写 CLI 的绝对路径** —— 会话环境里的 `BUZZ_PRIVATE_KEY` 是占位值 `use-the-buzzwake-wrapper`，真私钥只在 `env` 文件里，由 `$BUZZWAKE_HOME/bin/buzz` 包装在运行时读进去（README 坑 40）。直接调 `/Applications/Buzz.app/Contents/Resources/bin/buzz` 会报 `invalid BUZZ_PRIVATE_KEY` —— 这是故意的：没有私钥时 CLI 会悄悄用 Desktop 配对的身份签名。git 同理，Buzz 仓库的凭证助手要指向 `bin/git-credential-nostr`，`doctor` 的「会话身份」会报。排查时也别跑 `env`、`printenv` 或带 command 列的 `ps`。
 
 ## 改代码时
 
 纯 `.mjs`，无构建。保持既有风格：无依赖、只用 node 内置模块、注释用简洁英文、hook 里不依赖 `jq`（macOS 不保证有）。
 
 改了行为要同步 `README.md` 的坑列表。
-仓库没有测试框架，但**解析器、投递文本、投递 hook 各有一套回归用例**，改 `lib/parse-event.mjs` / `lib/resume.mjs` / `hooks/buzz-drain.sh` 前后都跑一次：
+仓库没有测试框架，但**解析器、投递文本、投递 hook、表情回应、watcher 各有一套回归用例**，改 `lib/parse-event.mjs` / `lib/resume.mjs` / `hooks/buzz-drain.sh` / `lib/acks.mjs` / `lib/cmd/internal.mjs` 前后都跑一次（都要带临时 `BUZZWAKE_HOME=$(mktemp -d)`）：
 
 ```bash
 node tests/parse-event.mjs     # 解析器；无依赖，只用 node 内置模块；失败退出码 1
 node tests/format-event.mjs    # 投递文本，含填好的 回复: 命令
-node tests/drain-hook.mjs      # PostToolUse hook：子 agent 的调用不许把消息领走
+node tests/drain-hook.mjs      # PostToolUse hook：子 agent 的调用不许把消息领走；分批；放不下的表情回应留到下一轮
+node tests/acks.mjs            # 表情回应的拉取：假 buzz CLI 离线跑一次性进程
+node tests/watcher.mjs         # 只有表情时不叫醒；watcher / SessionStart 触发拉取
+node tests/doctor-gate.mjs     # doctor：both 模式下 Desktop 侧访问设置比 sidecar 窄要报出来
+node tests/buzz-app.mjs        # Buzz 1.0：大小写撞名、CLI 路径自愈、vendor 的 buzz-acp、1.0 名册、doctor 的 1.0 判断、缺 buzz-acp 时拒绝启动
+node tests/nostr-key.mjs       # 安装器从私钥本地算 pubkey（hex / nsec）；npub 编码
+node tests/claim.mjs           # 跨进程去重：两个进程抢同一批 1000 个 id，每个只赢一次；旧环兼容
+node tests/raw-event.mjs       # relay 原始事件 → 事件对象和 buzz-acp 版式的文本（往返 parse-event 不变）；作者门禁
+node tests/mention-poll.mjs    # 补拉：假 CLI 离线跑；宽限期、重叠、旧环、作者门禁、私聊（含隐藏的）、出错不动游标、新加入/离开的频道、作者名、正文里的字段行和帧标记、sidecar 和补拉只投一次、按发出顺序排队
+node tests/sidecar-log.mjs     # sidecar 日志里的连接状态（例行重连不算错；崩溃循环跨重启算断线时长）
+node tests/doctor-poll.mjs     # doctor 的「补拉」行；SessionStart 的实时通道告警
+node tests/session-identity.mjs  # 会话环境里没有私钥：SessionStart 写的内容、buzz / git 包装、scrub、doctor「会话身份」
 ```
 
-三者的锚点都是 `tests/fixtures/quoted-frame.json` —— 从一条被我们自己 gate 丢掉的**真实事件**派生：帧结构和正文里的三处危险行（行内的开闭标签、fenced 代码块、代码块里的 `回复:` 行）原样保留，只换了文字和标识。这个解析器已经静默吃过两次消息，两次都是合成用例全过而线上不行（README 坑 30），所以加用例时**抓真实帧，别自己造**；要脱敏就只换文字不动结构，再临时回退修复，确认用例照样变红。
+parse-event / format-event / drain-hook 三套的锚点都是 `tests/fixtures/quoted-frame.json` —— 从一条被我们自己 gate 丢掉的**真实事件**派生：帧结构和正文里的三处危险行（行内的开闭标签、fenced 代码块、代码块里的 `回复:` 行）原样保留，只换了文字和标识。这个解析器已经静默吃过两次消息，两次都是合成用例全过而线上不行（README 坑 30），所以加用例时**抓真实帧，别自己造**；要脱敏就只换文字不动结构，再临时回退修复，确认用例照样变红。
+
+改了 `lib/install-info.mjs` / `lib/buzz-app.mjs` / `lib/cmd/doctor.mjs` / `lib/cmd/service.mjs` 也要跑 doctor-gate、buzz-app、doctor-poll 三套。它们用假的 `Buzz.app`（`BUZZWAKE_BUZZ_APP`）和临时 `HOME`，不碰真机。改了 `lib/ingest.mjs` / `lib/claim.mjs` / `lib/mention-poll.mjs` / `lib/raw-event.mjs` / `lib/author-gate.mjs` / `agent/spool-agent.mjs` 就跑 claim、raw-event、mention-poll 三套。
+
+补拉的测试必须给 `install.json` 一个假的 `buzz`，并在 `env` 文件里写假私钥：补拉只认 `env` 文件里的 `BUZZ_PRIVATE_KEY`，没有就不调 CLI。修复前开始的 Claude 会话，进程环境里还是真私钥，测试若靠进程环境变量，就会以真身份去打 relay。表情轮询没有这道保护，所以测试的 `routes.json` 要把 `reactions.enabled` 关掉。
 
 ## 仓库
 

@@ -99,5 +99,33 @@ group('3. 显示名带空格', () => {
   check('--mention 仍是 hex', reply.command.includes(`--mention ${real.pubkey}`), true)
 })
 
+// Same reasoning as the reply command: the "got it" option has to be in context
+// at the moment of answering, so it ships pre-filled in every header.
+const ackLine = (text) => {
+  const lines = text.split('\n')
+  const header = lines.slice(0, lines.indexOf(''))
+  const index = header.findIndex((line) => line.startsWith('回执: '))
+  return index === -1 ? null : { index, line: header[index], header }
+}
+
+group('4. 回执行 —— 只表示收到时点 👌 的命令也填好了', () => {
+  const ack = ackLine(formatEvent(event))
+  check('有回执行', ack !== null, true)
+  check('完整事件 id + 👌', ack.line.startsWith(`回执: buzz reactions add --event ${real.id} --emoji 👌`), true)
+  check('在回复命令之后（不当成默认动作）', ack.index > ack.header.indexOf('BUZZ_EOF'), true)
+  check('写明不能代替答复', ack.line.includes('不能代替答复'), true)
+  check('forum 帖子也有（表情不受 --reply-to 约束）', ackLine(formatEvent({ ...event, kind: 45001 })) !== null, true)
+  check('没有事件 id 就不给', ackLine(formatEvent({ ...event, id: null })), null)
+})
+
+group('5. 补收行 —— 只给补拉和订阅回补到的、确实晚了的', () => {
+  const lateLine = (patch) => formatEvent({ ...event, created_at: 1_000_000, ...patch }).split('\n').find((line) => line.startsWith('补收:')) || null
+  check('补拉送到：照旧写晚了多久', lateLine({ via: 'poll', received_at: 1_000_600 }), '补收: 实时通道漏了这条，发出约 10 分钟后由补拉送到')
+  check('订阅回补、晚了 5 分钟：写连接恢复后补到', lateLine({ via: 'subscribe', backfilled: true, received_at: 1_000_300 }), '补收: 发出约 5 分钟后，连接恢复后补到')
+  check('订阅回补、只晚 2 分钟以内：不写（多半是重连或时钟差）', lateLine({ via: 'subscribe', backfilled: true, received_at: 1_000_100 }), null)
+  check('订阅实时收到：再晚也不写（发送方时钟可能不准）', lateLine({ via: 'subscribe', received_at: 1_003_600 }), null)
+  check('sidecar 收到：不写', lateLine({ via: 'sidecar', received_at: 1_003_600 }), null)
+})
+
 console.log(`\n${failed === 0 ? '全部通过' : `${failed} 项失败`}：${passed} passed, ${failed} failed`)
 process.exit(failed === 0 ? 0 : 1)

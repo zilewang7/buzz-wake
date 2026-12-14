@@ -1,0 +1,6 @@
+{
+  "id": "buzzwake.listing",
+  "name": "buzz-wake 登记",
+  "apiVersion": 1,
+  "description": "把在终端里由 buzz-wake 运行的 agent 列进 Agents 页（不导入、可撤回）。用完即可停用。"
+}

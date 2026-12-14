@@ -35,9 +35,10 @@ sid="${sid%%\"*}"
 # missed subagent silently restores the bug, an over-eager match only delays.
 case "$payload" in *'"agent_id"'*) exit 0 ;; esac
 
-for f in "$WAKE_HOME/sessions/$sid/pending/"*.json; do
-  [ -e "$f" ] || exit 0
-  break
+# acks/ holds reactions on our own messages (lib/acks.mjs). They never wake a
+# session, so a tool call like this one is where most of them get handed over.
+for f in "$WAKE_HOME/sessions/$sid/pending/"*.json "$WAKE_HOME/sessions/$sid/acks/"*.json; do
+  [ -e "$f" ] || continue
+  exec "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/bin/buzzwake" internal-drain "$sid"
 done
-
-exec "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/bin/buzzwake" internal-drain "$sid"
+exit 0
