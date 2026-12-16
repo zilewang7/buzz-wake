@@ -122,8 +122,10 @@ group('1. doctor 补拉 —— 还没跑过、正常、有补收、有错误', (
   )
   check('24 小时内补收过：警告，只数 24 小时内的', [recovered.startsWith('!'), recovered.includes('24 小时内补收 2 条（1 条是给你的）')], [true, true])
   check('给出排查方向', recovered.includes('断线记录'), true)
-  const broken = doctorLine(setup({ poll: { last_done_at: now - 20, channel_count: 6, last_error: { at: now - 20, message: 'ch=11111111 exit timeout' } } }), '补拉')
-  check('有错误：警告，带上错误', [broken.startsWith('!'), broken.includes('最近错误：ch=11111111 exit timeout')], [true, true])
+  const broken = doctorLine(setup({ poll: { last_done_at: now - 20, channel_count: 6, failures: 3, last_error: { at: now - 20, message: 'ch=11111111 exit timeout' } } }), '补拉')
+  check('连着几轮报错、从没成功过：警告，带上错误', [broken.startsWith('!'), broken.includes('最近错误：ch=11111111 exit timeout')], [true, true])
+  const blip = doctorLine(setup({ poll: { last_done_at: now - 20, last_ok_at: now - 60, channel_count: 6, failures: 1, last_error: { at: now - 20, message: 'ch=11111111 exit timeout' } } }), '补拉')
+  check('刚报错、1 分钟前还成功过：不警告，照样带上错误', [blip.startsWith('!'), blip.includes('最近错误：ch=11111111 exit timeout')], [false, true])
   check('没有 pubkey_hint：警告', doctorLine(setup({ install: { pubkey_hint: null } }), '补拉').startsWith('! 补拉'), true)
 })
 
@@ -134,7 +136,7 @@ group('2. SessionStart —— 实时通道没装：没有消息也告警', () =>
 })
 
 group('3. SessionStart —— 补拉也一直在报错：说收不到', () => {
-  const alert = sessionStart(setup({ poll: { last_ok_at: now - 3600, last_error: { at: now - 30, message: 'channels list exit 2 network' } } }))
+  const alert = sessionStart(setup({ poll: { last_ok_at: now - 3600, failures: 20, last_error: { at: now - 30, message: 'channels list exit 2 network' } } }))
   check('告警说清两条都断了', alert.includes('补拉也在报错（channels list exit 2 network），新消息暂时收不到'), true)
 })
 

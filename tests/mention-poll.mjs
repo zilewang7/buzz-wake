@@ -401,6 +401,7 @@ await group('6. 出错 —— 游标不动、记错误；恢复后清掉', () =>
   const made = poll(home)
   check('认不出私聊就不拉：没有 messages get', made.some((args) => args.includes('get') && args.includes('messages')), false)
   check('错误写进状态', state(home).last_error?.message.startsWith('dms list exit 2'), true)
+  check('连续失败：1 轮', state(home).failures, 1)
   // A cursor left by an earlier run, ten minutes back.
   const held = now - 600
   writeFileSync(statePath(home), JSON.stringify({ ...state(home), last_started_at: 0, cursors: { [CH1]: held } }))
@@ -408,12 +409,13 @@ await group('6. 出错 —— 游标不动、记错误；恢复后清掉', () =>
   poll(home)
   check('频道拉取失败：游标原地不动', state(home).cursors[CH1], held)
   check('错误是这个频道的', state(home).last_error?.message.startsWith(`ch=${CH1.slice(0, 8)} exit 2`), true)
+  check('连续失败：2 轮', state(home).failures, 2)
   setData(home, { messages: { [CH1]: [message(0x401, ALICE, CH1)] } })
   rewindLease(home)
   const retried = poll(home)
   const get = retried.find((args) => args.includes('get') && args.includes(CH1))
   check('恢复后从原游标减重叠窗口重拉', Number(get[get.indexOf('--since') + 1]), held - 900)
-  check('恢复：补上了，错误清掉', [pendingIds(home), state(home).last_error], [[id(0x401)], null])
+  check('恢复：补上了，错误和连续失败都清掉', [pendingIds(home), state(home).last_error, state(home).failures], [[id(0x401)], null, 0])
   check('恢复后游标前进到宽限期边界', state(home).cursors[CH1] >= now - 90, true)
   check('日志写了恢复', routerLog(home).includes('[poll] 恢复正常'), true)
 })

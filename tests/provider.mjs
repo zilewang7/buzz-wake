@@ -224,6 +224,31 @@ console.log('6. 断言：失败、续办与等待')
     check('请求逐项合规', fake.problems, [])
     await fake.close()
   }
+  // fi login lands while a renewal's request is out: the login's enrollment is
+  // the newer one and voids the renewal's grant, so the renewal must not write.
+  {
+    const paths = files()
+    const login = { version: 1, agent, owner, token: 'login-grant-token-0123456789', expires_in: 691200, enrolled_at: clock() + 1 }
+    let fake = null
+    fake = await fakeBuilderlab({
+      agent,
+      owner,
+      on: {
+        grant: () => {
+          writeGrant({ ...login, adapter: fake.url, issuer: fake.url }, paths.grantFile)
+          fake.state.grants = [login.token]
+          fake.state.enrolled += 1
+          return [200, { access_token: 'renewal-grant-token-0123456789', issued_token_type: 'urn:nostr:params:oauth:token-type:nip-fi-agent-grant', token_type: 'N_A', expires_in: 691200, nostr_owner_pubkey: owner, nip_fi_issuer: fake.url }]
+        },
+      },
+    })
+    writeGrant({ version: 1, adapter: fake.url, agent, owner, issuer: 'x', token: 'old-grant-token-0123456789', expires_in: 691200, enrolled_at: clock() - 7 * 86400 }, paths.grantFile)
+    const core = make(fake, paths, { required: true, stored: await sessionAt(fake) })
+    const minted = await ask(core, 'federated_identity', [RELAY])
+    check('续办途中有人重新登录：文件里留的是登录办的授权', [readGrant(paths.grantFile).token, readGrant(paths.grantFile).enrolled_at], [login.token, login.enrolled_at])
+    check('照样用登录办的授权铸出断言', [minted.status, fake.state.minted], [200, 1])
+    await fake.close()
+  }
   // Voided elsewhere: renew once on invalid_grant; voided again at once: no churn.
   {
     const fake = await fakeBuilderlab({ agent, owner })

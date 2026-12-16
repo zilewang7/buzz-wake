@@ -1,0 +1,15 @@
+{
+  "id": "buzzwake.bridge",
+  "name": "buzz-wake",
+  "apiVersion": 1,
+  "minBuzzVersion": "1.0.19",
+  "description": "See and manage the Claude agents buzz-wake runs in your terminal: their health, which session each channel wakes, who can wake them, and fixes for problems.",
+  "host": {
+    "commands": [
+      { "id": "snapshot", "program": "buzzwake", "args": ["desktop", "snapshot"], "maxOutputBytes": 262144 }
+    ],
+    "processes": [
+      { "id": "act", "program": "buzzwake", "args": ["desktop", "act"] }
+    ]
+  }
+}

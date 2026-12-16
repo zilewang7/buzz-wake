@@ -50,7 +50,7 @@ Buzz Desktop 1.0（[block/buzz-app](https://github.com/block/buzz-app)，包标�
 在 1.0 里要注意：
 
 1. Agents 页的 **Import them now**、导入对话框的 **Import as**、会话里的 **Connect …** 卡片 —— 都别点。
-2. 发带 @ 的消息时弹出的 **Import … ?** 对话框，选 **Just send**。App 每次重启后第一次 @ 都会再问。用 `tools/desktop-listing` 插件把这个 agent 登记进 Agents 页（转正）之后就不再弹，步骤见那个目录里的 README。
+2. 发带 @ 的消息时弹出的 **Import … ?** 对话框，选 **Just send**。App 每次重启后第一次 @ 都会再问。装上 buzz-wake 插件（`tools/desktop-bridge`），把这个 agent 登记进 Agents 页（转正）之后就不再弹，它还会像原生 agent 一样显示实时状态，步骤见那个目录里的 README。
 3. **任何情况下都别在 1.0 里 Delete 这个 agent** —— 会把它移出所有频道并在社区里归档。误导入了先 ⌘Q 止损（这只是暂停，下次打开 Buzz 它又会运行），再处理。
 4. 1.0 不能导出 agent 私钥。新机器上装 buzz-wake，私钥要从装过这个身份的机器上复制它的 env：默认 profile 在 `~/.buzz-wake/env`，其他 profile 在各自的 `BUZZWAKE_HOME` 下。还没升级的机器也可以在 0.5.x 里 Export。从零新建一个由 buzz-wake 运行的 agent 则用不着导出：安装器能生成私钥，并引导你在 Desktop 里签 owner 授权。
 
