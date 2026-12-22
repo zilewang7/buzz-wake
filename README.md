@@ -562,4 +562,4 @@ buzzwake desktop unpatch       # 仅 0.5.x：还原 Desktop 的 agent 记录（�
 
 ## 许可证
 
-[MIT](LICENSE)
+[MITNC-1.0](LICENSE)
